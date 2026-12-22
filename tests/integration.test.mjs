@@ -7,16 +7,22 @@ import * as state from '../state.js';
 import { gameProfileText } from '../game-profile-text.js';
 import { browserEnvironment } from './browser-fixtures.mjs';
 import { reportDatabase } from './report-store-fixtures.mjs';
-import { createPrivateInterceptor } from '../private-host.js';
+import { createPrivateInterceptor, withSetupGate } from '../private-host.js';
 import { choiceResolutionInstructions, freezeChoiceResolution } from '../choice-resolution.js';
 
 // Loads the real extension entry point. Only SillyTavern/DOM services are doubles.
-async function host(initialSettings = {}, environment = browserEnvironment({indexedDB:reportDatabase()}), initialMetadata = null) {
+async function host(initialSettings = {}, environment, initialMetadata) {
+    const blackboard = { simulationFidelity: 'ultra', functionTool: true, autoInjectPrompt: true, historyRollback: true, ...initialSettings };
+    return hostWithSettings({ blackboard }, environment, initialMetadata);
+}
+
+async function hostWithSettings(extensionSettings, environment = browserEnvironment({indexedDB:reportDatabase()}), initialMetadata = null) {
     const handlers = new Map(), tools = new Map(), prompts = new Map(), errors = [];
+    const saves = { chat: 0, metadata: 0 };
     const names = ['GENERATE_BEFORE_COMBINE_PROMPTS','MESSAGE_SENT','CHAT_CHANGED','MESSAGE_DELETED','MESSAGE_SWIPED','GENERATION_STARTED','GENERATION_STOPPED','GENERATE_AFTER_DATA','MESSAGE_RECEIVED','TOOL_CALLS_PERFORMED'];
     const ctx = {
         chat: [], chatId:'Test campaign', characterId:0, characters:[{avatar:'hero.png'}], chatMetadata: structuredClone(initialMetadata ?? { variables: {} }),
-        extensionSettings: { blackboard: { simulationFidelity: 'ultra', functionTool: true, autoInjectPrompt: true, historyRollback: true, ...initialSettings } },
+        extensionSettings: structuredClone(extensionSettings),
         eventTypes: Object.fromEntries(names.map(n => [n, n])),
         eventSource: {
             on: (event, f) => { const list = handlers.get(event) || []; list.push(f); handlers.set(event, list); },
@@ -24,9 +30,12 @@ async function host(initialSettings = {}, environment = browserEnvironment({inde
         },
         registerFunctionTool: t => tools.set(t.name, t), unregisterFunctionTool: name => tools.delete(name),
         setExtensionPrompt: (key, value) => prompts.set(key, value),
-        saveChatDebounced() {}, saveMetadataDebounced() {}, saveSettingsDebounced() {},
+        saveChatDebounced() { saves.chat++; },
+        saveMetadataDebounced() { saves.metadata++; },
+        saveSettingsDebounced() {},
     };
-    ctx.variables = { local: { get: k => ctx.chatMetadata.variables?.[k], set: (k, v) => { ctx.chatMetadata.variables ??= {}; ctx.chatMetadata.variables[k] = v; } } };
+    // Stock SillyTavern creates a variable container on a local GET.
+    ctx.variables = { local: { get: k => (ctx.chatMetadata.variables ??= {})[k], set: (k, v) => { ctx.chatMetadata.variables ??= {}; ctx.chatMetadata.variables[k] = v; } } };
     let initialize, privateRunner, privateOptions;
     const notices = [], exported = [], blobs = new Map();
     const jq = new Proxy({}, { get: (_, key) => key === 'length' ? 1 : key === 'val' ? (...args) => args.length ? jq : '' : () => jq });
@@ -93,11 +102,119 @@ async function host(initialSettings = {}, environment = browserEnvironment({inde
     await entry.evaluate();
     await initialize();
     assert.deepEqual(errors, [], 'The real entry point must initialize without swallowed errors.');
-    return { ctx, tools, prompts, notices, exported,
+    return { ctx, tools, prompts, notices, exported, saves, setup: privateOptions.setup,
         clearReport:()=>cache.get('./private-runner.js').namespace.clearPrivateReport(),
         exportReport:()=>cache.get('./private-runner.js').namespace.downloadPrivateReport(),
         failPrivate: (...args) => privateOptions.onFailure(...args), ui: $, imageCommands: stubs.SlashCommandParser.commands, getReport: () => cache.get('./private-runner.js').namespace.getPrivateReport(), runPrivate: (...args) => privateRunner(...args), api: entry.namespace, emit: async (name, ...args) => { for (const f of handlers.get(name) || []) await f(...args); } };
 }
+
+for (const [name, extensionSettings] of [['missing', {}], ['empty', { blackboard: {} }]]) {
+    test(`fresh installation with ${name} saved settings leaves ordinary chats untouched`, async () => {
+        const h = await hostWithSettings(extensionSettings, undefined, { unrelated: true });
+        assert.equal(h.ui('#blackboard_function_tool').prop('checked'), false);
+        assert.equal(h.ui('#blackboard_auto_scene_background').prop('checked'), false);
+        assert.deepEqual([...h.tools.keys()], []);
+        assert.equal(h.prompts.get('blackboard_system_prompt'), '');
+        assert.equal(h.prompts.get('blackboard_bg_prompt'), '');
+        assert.equal(h.api.getBlackboard(), '');
+        h.api.getBlackboardMonitorStatus();
+        h.ctx.chat.push({ is_user: false, mes: 'An ordinary greeting.' });
+        await h.emit('CHAT_CHANGED');
+        await user(h, 'Hello.');
+        h.ctx.chat.push({ is_user: false, mes: 'An ordinary reply.' });
+        await h.emit('MESSAGE_RECEIVED', 2);
+        await h.emit('GENERATE_BEFORE_COMBINE_PROMPTS');
+        assert.deepEqual(h.ctx.chatMetadata, { unrelated: true });
+        assert.ok(h.ctx.chat.every(message => message.extra === undefined));
+        assert.deepEqual(h.saves, { chat: 0, metadata: 0 });
+    });
+}
+
+test('ordinary generation bypasses Blackboard setup when simulation is off', async () => {
+    const h = await hostWithSettings({});
+    h.ctx.mainApi = 'textgenerationwebui';
+    const failures = [];
+    const intercept = withSetupGate(async () => {}, {
+        ...h.setup,
+        getContext: () => h.ctx,
+        isKeySavePending: () => false,
+        showPanel: () => assert.fail('An inactive chat must not open the setup panel'),
+    }, error => failures.push(error));
+    await intercept(h.ctx.chat, 8000, () => assert.fail('An inactive chat must not abort native generation'), 'normal');
+    assert.deepEqual(failures, []);
+});
+
+test('saved activation choices survive upgrades and omitted legacy settings keep their earlier defaults', async () => {
+    const legacy = await hostWithSettings({ blackboard: { customPrompt: 'Existing instructions.' } });
+    assert.equal(legacy.ui('#blackboard_function_tool').prop('checked'), true);
+    assert.equal(legacy.ui('#blackboard_auto_scene_background').prop('checked'), true);
+    assert.equal(legacy.ui('#blackboard_custom_prompt').val(), 'Existing instructions.');
+
+    const metadata = {
+        blackboard_settings: { version: 1, enabled: true, values: { functionTool: false, autoSceneBackground: true } },
+    };
+    const h = await hostWithSettings({ blackboard: { functionTool: true, autoSceneBackground: false } }, undefined, metadata);
+    await h.emit('CHAT_CHANGED');
+    assert.deepEqual(h.ctx.chatMetadata, metadata);
+    assert.deepEqual(h.saves, { chat: 0, metadata: 0 });
+    assert.equal(h.ui('#blackboard_settings_scope').val(), 'chat');
+    assert.equal(h.tools.has('UpdateBlackboard'), false);
+    assert.equal(h.tools.has('SetSceneBackground'), true);
+    await switchCampaign(h, { chatId: 'Global campaign', chat: [], chatMetadata: {} });
+    assert.equal(h.ui('#blackboard_settings_scope').val(), 'global');
+    assert.equal(h.tools.has('UpdateBlackboard'), true);
+    assert.equal(h.tools.has('SetSceneBackground'), false);
+});
+
+test('a fresh installation can enable simulation for one chat before enabling the global setting', async () => {
+    const h = await hostWithSettings({});
+    selectSettingsScope(h, 'chat');
+    h.ui('#blackboard_function_tool').prop('checked', true).trigger('change');
+    const enabledChat = campaignState(h);
+    assert.equal(h.tools.has('UpdateBlackboard'), true);
+    assert.equal(h.ctx.extensionSettings.blackboard.functionTool, false);
+
+    await switchCampaign(h, { chatId: 'Ordinary chat', chat: [], chatMetadata: {} });
+    assert.equal(h.tools.has('UpdateBlackboard'), false);
+    await user(h, 'An ordinary message.');
+    assert.equal(h.ctx.chat.at(-1).extra, undefined);
+    await switchCampaign(h, enabledChat);
+    assert.equal(h.tools.has('UpdateBlackboard'), true);
+    await user(h, 'A simulated turn.');
+    assert.equal(h.ctx.chat.at(-1).extra.blackboard_snapshot, '');
+
+    selectSettingsScope(h, 'global');
+    h.ui('#blackboard_function_tool').prop('checked', true).trigger('change');
+    await switchCampaign(h, { chatId: 'Inherit enabled global', chat: [], chatMetadata: {} });
+    assert.equal(h.tools.has('UpdateBlackboard'), true);
+    assert.equal(h.tools.has('SetSceneBackground'), false);
+});
+
+test('inactive simulation leaves old snapshots and unrelated tool messages untouched, even with backgrounds enabled', async () => {
+    const board = '[SCENE #room]\nCurrent room.';
+    const old = { is_user: false, mes: 'Earlier reply.' };
+    state.writeSnapshot(old, '[SCENE #hall]\nEarlier hall.', { version: 1, turn: 0, ages: {}, baseline: '' });
+    const h = await hostWithSettings({ blackboard: { functionTool: false, autoSceneBackground: true } }, undefined, {
+        variables: { world_blackboard: board },
+    });
+    const otherTool = { is_system: true, mes: 'Another extension still owns this.', extra: {
+        tool_invocations: [{ name: 'OtherTool', parameters: '{}', result: 'done' }],
+    } };
+    h.ctx.chat.push(old);
+    const originalChat = structuredClone(h.ctx.chat);
+    const originalMetadata = structuredClone(h.ctx.chatMetadata);
+    await h.emit('CHAT_CHANGED');
+    await h.emit('MESSAGE_SWIPED', 0);
+    await h.emit('MESSAGE_DELETED');
+    await h.emit('GENERATION_STARTED', 'regenerate', {}, false);
+    h.ctx.chat.push(otherTool);
+    const originalTool = structuredClone(otherTool);
+    await h.emit('TOOL_CALLS_PERFORMED');
+    assert.deepEqual(h.ctx.chat, [...originalChat, originalTool]);
+    assert.deepEqual(h.ctx.chatMetadata, originalMetadata);
+    assert.deepEqual(h.saves, { chat: 0, metadata: 0 });
+    assert.equal(h.tools.has('SetSceneBackground'), true);
+});
 
 test('registered built-in dice need no D&D Dice and preserve external tool ownership', async () => {
     const h = await host({ autoSceneBackground: false });
@@ -384,7 +501,31 @@ test('chat switching never uses another chat engine or XP ledger', async () => {
     await h.emit('CHAT_CHANGED');
     assert.match(h.api.getBlackboard(), /Other campaign/);
     assert.equal(state.readProgression(h.api.getBlackboard()), null);
-    assert.equal(h.ctx.chatMetadata.blackboard_engine.turn, 0);
+    assert.equal(h.ctx.chatMetadata.blackboard_engine, undefined);
+    assert.equal(h.ctx.chat[0].extra, undefined);
+    const before = { ...h.saves };
+    h.api.getBlackboardMonitorStatus();
+    assert.equal(h.ctx.chatMetadata.blackboard_engine, undefined);
+    assert.deepEqual(h.saves, before);
+    await user(h);
+    assert.equal(h.ctx.chatMetadata.blackboard_engine.turn, 1);
+});
+
+test('opening an active historical branch restores its board in memory without writing the chat', async () => {
+    const historical = '[SCENE #branch]\nThe door is closed.';
+    const future = '[SCENE #branch]\nThe door is open.';
+    const h = await host({ autoSceneBackground: false });
+    const message = { is_user: false, mes: 'Historical reply.' };
+    state.writeSnapshot(message, historical, { version: 1, turn: 0, baseline: historical, ages: {} });
+    const before = structuredClone(message);
+    h.ctx.chat = [message];
+    h.ctx.chatMetadata = { variables: { world_blackboard: future } };
+    await h.emit('CHAT_CHANGED');
+    assert.equal(h.api.getBlackboard(), historical);
+    assert.deepEqual(h.ctx.chat, [before]);
+    assert.deepEqual(h.saves, { chat: 0, metadata: 0 });
+    await user(h);
+    assert.equal(h.ctx.chat.at(-1).extra.blackboard_snapshot, historical);
 });
 test('equal board text restores different age metadata when switching swipes', async () => {
     const h = await host(); h.api.setBlackboard('[SCENE #wall]\nStone.');

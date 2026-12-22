@@ -4,6 +4,15 @@ This file records development history, not a claim that every version was publis
 as a GitHub Release. Entries summarize previous notes. Dates are omitted where no
 release date was established. Current behavior is described in [README.md](README.md).
 
+## 1.20.1
+
+- Start new installations with simulation and automatic scene backgrounds off.
+  Enable either feature through global defaults or this chat's settings. Keep
+  saved preferences for existing installations and chats.
+- Skip automatic world-state writes in chats with simulation disabled. Opening
+  a chat no longer creates a snapshot or schedules a Blackboard save.
+- Add a Control Panel and Inspector screenshot and shorten the README.
+
 ## 1.20.0 — 2026-11-16 — Separate simulation connection
 
 - Release the approved 1.19.2 build: use a saved Chat Completion profile for

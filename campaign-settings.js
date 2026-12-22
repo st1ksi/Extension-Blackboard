@@ -7,10 +7,12 @@ export function createCampaignSettings({ getContext, defaults, migrate = () => {
     const metadata = context => context.chatMetadata ?? context.chat_metadata;
     const chatId = context => context.chatId ?? context.getCurrentChatId?.();
     const available = context => isObject(metadata(context)) && chatId(context) != null && chatId(context) !== '';
+    const chatValues = new WeakMap();
+    const defaultKeys = Object.keys(defaults);
 
     function initialize(value) {
         migrate(value);
-        for (const key of Object.keys(defaults)) {
+        for (const key of defaultKeys) {
             if (!Object.hasOwn(value, key)) value[key] = structuredClone(defaults[key]);
         }
         normalize(value);
@@ -33,7 +35,19 @@ export function createCampaignSettings({ getContext, defaults, migrate = () => {
     function get() {
         const context = getContext();
         const saved = available(context) && record(context);
-        return saved?.enabled ? initialize(saved.values) : global(context);
+        return saved?.enabled ? effectiveChatValues(saved) : global(context);
+    }
+    function effectiveChatValues(saved) {
+        const values = saved.values;
+        const cached = chatValues.get(values);
+        if (cached && (cached !== values || defaultKeys.every(key => Object.hasOwn(values, key)))) return cached;
+
+        // Legacy values that need migration stay untouched until the user saves settings.
+        // Already normalized values retain the existing mutable settings object.
+        const normalized = initialize(structuredClone(values));
+        const effective = JSON.stringify(normalized) === JSON.stringify(values) ? values : normalized;
+        chatValues.set(values, effective);
+        return effective;
     }
     function status() {
         const context = getContext();
@@ -51,7 +65,10 @@ export function createCampaignSettings({ getContext, defaults, migrate = () => {
     function save() {
         const context = getContext();
         const saved = available(context) && record(context);
-        if (saved?.enabled) return saveMetadata(context);
+        if (saved?.enabled) {
+            Object.assign(saved.values, effectiveChatValues(saved));
+            return saveMetadata(context);
+        }
         return context.saveSettingsDebounced?.();
     }
     function setScope(scope) {

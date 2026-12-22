@@ -91,7 +91,7 @@ export const FIDELITY_PRESETS = Object.freeze({
 
 // Default extension settings
 const defaultSettings = Object.freeze({
-    functionTool: true,
+    functionTool: false,
     autoInjectPrompt: true,
     historyRollback: true,
     privateReview: false,
@@ -111,13 +111,18 @@ const defaultSettings = Object.freeze({
     targetMinTokens: 2000,
     targetMaxTokens: 4000,
     customPrompt: '',
-    autoSceneBackground: true,
+    autoSceneBackground: false,
     customBackgroundPrompt: '',
 });
 
 const campaignSettings = createCampaignSettings({
     getContext: () => SillyTavern.getContext(), defaults: defaultSettings,
     migrate: settings => {
+        // Older saved preferences inherited these defaults if the flags were absent.
+        if (Object.keys(settings).length) {
+            if (!Object.hasOwn(settings, 'functionTool')) settings.functionTool = true;
+            if (!Object.hasOwn(settings, 'autoSceneBackground')) settings.autoSceneBackground = true;
+        }
         migrateExecutionSettings(settings);
         migrateQualitySeparation(settings);
     },
@@ -187,15 +192,11 @@ function getSettings() {
 function getEngine() {
     const context = SillyTavern.getContext();
     const metadata = context.chatMetadata ?? context.chat_metadata;
-    if (!metadata) throw new Error('Chat metadata is unavailable.');
     const turn = (context.chat || []).filter(m => m.is_user && !m.is_system).length;
-    if (!metadata.blackboard_engine || metadata.blackboard_engine.version !== 1) {
-        metadata.blackboard_engine = { version: 1, turn, ages: {}, baseline: getBlackboard() };
-    }
-    const engine = metadata.blackboard_engine;
-    engine.turn = turn;
-    engine.ages = reconcileAges(getBlackboard(), engine.ages, turn);
-    return engine;
+    const text = getBlackboard();
+    const saved = metadata?.blackboard_engine;
+    const engine = saved?.version === 1 ? saved : { version: 1, baseline: text };
+    return { ...engine, turn, ages: reconcileAges(text, engine.ages, turn) };
 }
 
 export function getBlackboardMonitorStatus() {
@@ -283,18 +284,13 @@ export function syncExtensionPrompt() {
 export function getBlackboard() {
     try {
         const context = SillyTavern.getContext();
-        const valFromContext = context.variables?.local?.get(VARIABLE_NAME);
-        if (typeof valFromContext === 'string' && valFromContext.length > 0) {
-            return valFromContext;
-        }
-        const valFromMetadata = context.chatMetadata?.variables?.[VARIABLE_NAME]
+        // The stock local variable getter creates a variables object on first read.
+        const metadata = context.chatMetadata ?? context.chat_metadata;
+        const value = context.chatMetadata?.variables?.[VARIABLE_NAME]
             ?? context.chat_metadata?.variables?.[VARIABLE_NAME];
-        if (typeof valFromMetadata === 'string' && valFromMetadata.length > 0) {
-            return valFromMetadata;
-        }
-        if (valFromContext !== undefined && valFromContext !== null) {
-            return String(valFromContext);
-        }
+        if (value != null) return String(value);
+        if (metadata != null) return '';
+        return String(context.variables?.local?.get(VARIABLE_NAME) ?? '');
     } catch (e) {
         console.warn('Blackboard: Error in getBlackboard', e);
     }
@@ -311,20 +307,22 @@ export function getBlackboard() {
 export function stampSnapshot(targetIndex = null, snapshot = null) {
     const context = SillyTavern.getContext();
     const chat = context.chat;
-    if (!Array.isArray(chat) || !chat.length) return;
+    const metadata = context.chatMetadata ?? context.chat_metadata;
+    if (!metadata || !Array.isArray(chat) || !chat.length) return;
     const idx = Number.isInteger(targetIndex) ? targetIndex : chat.length - 1;
     if (idx < 0 || idx >= chat.length) return;
-    writeSnapshot(chat[idx], snapshot ?? getBlackboard(), getEngine());
+    const engine = getEngine();
+    metadata.blackboard_engine = engine;
+    writeSnapshot(chat[idx], snapshot ?? getBlackboard(), engine);
     saveChatSafe();
 }
 
-function restoreState(snapshot, reason) {
+function restoreState(snapshot, reason, persist = true) {
     const context = SillyTavern.getContext();
     const metadata = context.chatMetadata ?? context.chat_metadata;
     // Restore ages even if the board text is identical across two alternatives.
     metadata.blackboard_engine = snapshot.engine ?? { version: 1, turn: 0, ages: {}, baseline: snapshot.text };
-    setBlackboard(snapshot.text, { skipSnapshot: true, reason, restore: true });
-    syncExtensionPrompt();
+    setBlackboard(snapshot.text, { skipSnapshot: true, reason, restore: true, persist });
 }
 
 function turnStart(chat, end = chat.length - 1) {
@@ -334,14 +332,17 @@ function turnStart(chat, end = chat.length - 1) {
 }
 
 export function syncBlackboardFromHistory(triggerReason = 'history', targetIndex = null) {
-    if (!getSettings().historyRollback) return false;
+    const settings = getSettings();
+    if (!settings.functionTool || !settings.historyRollback) return false;
     const chat = SillyTavern.getContext().chat || [];
     const index = Number.isInteger(targetIndex) ? targetIndex : chat.length - 1;
     const msg = chat[index];
     const newSwipe = triggerReason === 'message_swiped' && Number.isInteger(msg?.swipe_id) && msg.swipe_id >= (msg.swipes?.length ?? 0);
     const snapshot = newSwipe ? turnStart(chat, index - 1) : findSnapshot(chat, index);
     if (snapshot) {
-        restoreState(snapshot, `restored ${triggerReason}`);
+        // An existing snapshot can resolve a branch's state in memory on open.
+        // Only user actions should schedule a save.
+        restoreState(snapshot, `restored ${triggerReason}`, triggerReason !== 'chat_changed');
         return true;
     }
     if (triggerReason !== 'chat_changed') {
@@ -351,7 +352,7 @@ export function syncBlackboardFromHistory(triggerReason = 'history', targetIndex
     return false;
 }
 
-export function setBlackboard(content, { skipSnapshot = false, reason = null, restore = false } = {}) {
+export function setBlackboard(content, { skipSnapshot = false, reason = null, restore = false, persist = true } = {}) {
     const context = SillyTavern.getContext();
     const metadata = context.chatMetadata ?? context.chat_metadata;
     if (!metadata) throw new Error('Cannot save Blackboard without chat metadata.');
@@ -359,15 +360,18 @@ export function setBlackboard(content, { skipSnapshot = false, reason = null, re
     // Manual edits allow explicit corrections. Model changes are validated in applyUpdate.
     // Old snapshots are restored verbatim, not migrated or rewritten during rollback.
     const value = restore ? raw : validateBoard(raw, null, { gameSystem: gameSystem(getSettings()) }).text;
-    const engine = restore ? metadata.blackboard_engine : getEngine();
+    const engine = (restore && metadata.blackboard_engine) || getEngine();
     const nextAges = reconcileAges(value, engine.ages, engine.turn);
-    if (context.variables?.local?.set) context.variables.local.set(VARIABLE_NAME, value);
+    if (persist && context.variables?.local?.set) context.variables.local.set(VARIABLE_NAME, value);
     metadata.variables ??= {};
     metadata.variables[VARIABLE_NAME] = value;
     engine.ages = nextAges;
     if (!context.chat?.length) engine.baseline = value;
-    context.saveMetadataDebounced?.();
-    if (!skipSnapshot) stampSnapshot(null, value);
+    metadata.blackboard_engine = engine;
+    if (persist) {
+        context.saveMetadataDebounced?.();
+        if (!skipSnapshot) stampSnapshot(null, value);
+    }
     syncExtensionPrompt();
     return value;
 }
@@ -1235,7 +1239,7 @@ jQuery(async function () {
             const on = (name, handler) => { if (eventTypes[name]) eventSource.on(eventTypes[name], handler); };
             on('GENERATE_BEFORE_COMBINE_PROMPTS', syncExtensionPrompt);
             on('MESSAGE_SENT', index => {
-                getEngine();
+                if (!getSettings().functionTool) return;
                 stampSnapshot(index); // Pre-action state, including the XP ledger and age counters.
                 syncExtensionPrompt();
             });
@@ -1244,14 +1248,14 @@ jQuery(async function () {
                 refreshSettingsUI();
                 registerFunctionTools();
                 clearPrivateReport();
-                const restored = syncBlackboardFromHistory('chat_changed');
-                if (!restored) { getEngine(); stampSnapshot(); }
+                syncBlackboardFromHistory('chat_changed');
                 syncExtensionPrompt();
             });
             on('MESSAGE_DELETED', () => syncBlackboardFromHistory('message_deleted'));
             on('MESSAGE_SWIPED', index => syncBlackboardFromHistory('message_swiped', index));
             on('GENERATION_STARTED', (type, options, dryRun) => {
-                if (dryRun || !getSettings().historyRollback || !['swipe', 'regenerate'].includes(type)) return;
+                const settings = getSettings();
+                if (dryRun || !settings.functionTool || !settings.historyRollback || !['swipe', 'regenerate'].includes(type)) return;
                 const chat = SillyTavern.getContext().chat || [];
                 const last = chat[chat.length - 1];
                 const end = last && !last.is_user && !last.is_system ? chat.length - 2 : chat.length - 1;
@@ -1259,17 +1263,20 @@ jQuery(async function () {
                 if (snapshot) restoreState(snapshot, 'before regeneration');
             });
             on('MESSAGE_RECEIVED', index => {
+                if (!getSettings().functionTool) return;
                 stampSnapshot(index);
                 syncExtensionPrompt();
             });
             on('TOOL_CALLS_PERFORMED', () => {
+                const settings = getSettings();
+                if (!settings.functionTool && !settings.autoSceneBackground) return;
                 const ctx = SillyTavern.getContext();
                 const last = ctx.chat?.[ctx.chat.length - 1];
                 if (last?.extra?.tool_invocations) {
                     // The host has not rendered this message yet. Preserve API tool data in
                     // extra, but do not publish private board contents in its visible body.
                     redactToolLog(last);
-                    stampSnapshot(ctx.chat.length - 1);
+                    if (settings.functionTool) stampSnapshot(ctx.chat.length - 1);
                 }
                 syncExtensionPrompt();
             });
